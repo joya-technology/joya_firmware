@@ -4,3 +4,4 @@ build_*/
 __pycache__/
 *.pyc
 *.log
+*.sh

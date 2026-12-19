@@ -73,9 +73,11 @@ int ble_send_battery_measurement(int32_t voltage_mv);
 /**
  * @brief Start advertising for a new connection or reconnection.
  * @param is_new_connection Set to true for new connections (JOYA SETUP), false for reconnections (JOYA).
+ * @param reset_progression Restart reconnect intervals from fast advertising.
  * @return 0 on success, or a negative error code on failure.
  */
-int ble_start_setup_advertising(bool is_new_connection);
+int ble_start_setup_advertising(bool is_new_connection, bool reset_progression);
+int ble_update_reconnect_advertising(void);
 
 /* Runs the connection iBeacon only while connectable advertising is active. */
 int ble_set_ibeacon_mode(ble_ibeacon_mode_t mode);

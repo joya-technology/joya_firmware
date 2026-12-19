@@ -4,7 +4,39 @@
 __pycache__/
 .venv/
 .idea/
-.vscode/settings.json
+.vscode/
+venv/
+.env
+.env.*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local trial data and analysis caches
+**/trials/
+**/sessions/
+**/measurements/
+**/joya_trial/
+**/joya_trial_*/
+*.csv
+*.jsonl
+*.parquet
+*.npy
+*.npz
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+synchronization.json
+*.local.json
+*.local.toml
+*.local.yaml
+*.local.yml
+
+# Reproducible fixture, intentionally versioned
+!tools/ota/examples/synthetic_trial/*.csv
 
 # Zephyr / Nordic build outputs
 **/build/

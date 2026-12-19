@@ -42,6 +42,70 @@ static const struct bt_le_adv_param joya_adv_param = {
 	.peer = NULL,
 };
 
+/* Advertising intervals are in 0.625 ms units. */
+static const uint16_t reconnect_adv_intervals[] = {338, 510, 1216, 2056};
+static const uint32_t reconnect_adv_thresholds_ms[] = {
+    30 * 1000, 5 * 60 * 1000, 10 * 60 * 1000, 60 * 60 * 1000
+};
+static atomic_t disconnected_at_ms;
+static atomic_t disconnected_at_valid;
+static uint8_t reconnect_adv_stage;
+static struct k_work_delayable reconnect_adv_work;
+/* Mirrors successful legacy start/stop operations and the one-time connection stop. */
+static atomic_t connectable_adv_running;
+static atomic_t reconnect_adv_enabled;
+static atomic_t reconnect_adv_recovering;
+static uint32_t reconnect_adv_retry_ms = 5000;
+
+static void reconnect_adv_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    if (atomic_get(&reconnect_adv_enabled) &&
+        (atomic_get(&connectable_adv_running) ||
+         atomic_get(&reconnect_adv_recovering)) &&
+        add_event(EV_BLE_ADV_INTERVAL_UPDATE) != 0 &&
+        atomic_get(&reconnect_adv_enabled)) {
+        (void)k_work_reschedule(&reconnect_adv_work, K_SECONDS(5));
+    }
+}
+
+static uint8_t reconnect_stage_for_elapsed(uint32_t elapsed_ms)
+{
+    uint8_t stage = 0;
+    while (stage < ARRAY_SIZE(reconnect_adv_thresholds_ms) &&
+           elapsed_ms >= reconnect_adv_thresholds_ms[stage]) {
+        stage++;
+    }
+    return stage;
+}
+
+static void schedule_reconnect_adv_stage(void)
+{
+    if (!atomic_get(&disconnected_at_valid) ||
+        emergency_phase_needs_notification(storage_get_emergency_phase()) ||
+        !atomic_get(&reconnect_adv_enabled) ||
+        !atomic_get(&connectable_adv_running) ||
+        reconnect_adv_stage >= ARRAY_SIZE(reconnect_adv_thresholds_ms)) {
+        return;
+    }
+    uint32_t elapsed_ms = k_uptime_get_32() -
+        (uint32_t)atomic_get(&disconnected_at_ms);
+    uint32_t threshold_ms = reconnect_adv_thresholds_ms[reconnect_adv_stage];
+    (void)k_work_reschedule(&reconnect_adv_work,
+                            K_MSEC(elapsed_ms >= threshold_ms ? 0 :
+                                   threshold_ms - elapsed_ms));
+}
+
+static struct bt_le_adv_param reconnect_adv_param(uint8_t stage)
+{
+    struct bt_le_adv_param param = joya_adv_param;
+    if (stage > 0) {
+        param.interval_min = reconnect_adv_intervals[stage - 1];
+        param.interval_max = param.interval_min;
+    }
+    return param;
+}
+
 /* The connection iBeacon uses a legacy advertising set. The final byte is a
  * placeholder measured-power value until it is calibrated on hardware.
  */
@@ -62,8 +126,6 @@ static const struct bt_data connection_ibeacon_ad[] = {
 
 static struct bt_le_ext_adv *ibeacon_adv;
 static bool ibeacon_running;
-/* Mirrors successful legacy start/stop operations and the one-time connection stop. */
-static atomic_t connectable_adv_running;
 static K_MUTEX_DEFINE(ibeacon_mutex);
 
 static int ibeacon_stop(void)
@@ -251,6 +313,10 @@ static void on_connected(struct bt_conn *conn, uint8_t err) {
     current_conn = bt_conn_ref(conn);
     diagnostics_session_epoch++;
     atomic_clear(&connectable_adv_running);
+    atomic_clear(&reconnect_adv_enabled);
+    atomic_clear(&reconnect_adv_recovering);
+    atomic_clear(&disconnected_at_valid);
+    (void)k_work_cancel_delayable(&reconnect_adv_work);
     current_conn_authenticated = false;
     notify_enabled = false;
     battery_change_notify_enabled = false;
@@ -275,6 +341,12 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason) {
         current_conn = NULL;
         current_conn_authenticated = false;
         diagnostics_session_epoch++;
+        atomic_set(&disconnected_at_ms, (atomic_val_t)k_uptime_get_32());
+        atomic_set(&disconnected_at_valid, 1);
+        atomic_clear(&reconnect_adv_enabled);
+        atomic_clear(&reconnect_adv_recovering);
+        reconnect_adv_stage = 0;
+        (void)k_work_cancel_delayable(&reconnect_adv_work);
     }
 
     notify_enabled = false;
@@ -528,6 +600,7 @@ static int ble_send_notify(struct bt_conn *conn, const uint8_t *data, uint16_t l
  */
 
 int ble_driver_init(void) {
+    k_work_init_delayable(&reconnect_adv_work, reconnect_adv_work_handler);
     int err = ota_access_init();
     if (err) {
         return err;
@@ -642,9 +715,29 @@ int ble_diagnostics_notify_for_session(uint32_t session,
     return err;
 }
 
-int ble_start_setup_advertising(bool is_new_connection)
+int ble_start_setup_advertising(bool is_new_connection, bool reset_progression)
 {
     int err;
+    struct bt_le_adv_param param = joya_adv_param;
+
+    if (!is_new_connection && reset_progression) {
+        /* Keep the pulse time if this start fails and the FSM retries. */
+        atomic_set(&disconnected_at_ms, (atomic_val_t)k_uptime_get_32());
+        atomic_set(&disconnected_at_valid, 1);
+    }
+
+    (void)k_work_cancel_delayable(&reconnect_adv_work);
+    atomic_clear(&reconnect_adv_enabled);
+    atomic_clear(&reconnect_adv_recovering);
+    reconnect_adv_retry_ms = 5000;
+    if (!is_new_connection && atomic_get(&disconnected_at_valid) &&
+        !emergency_phase_needs_notification(storage_get_emergency_phase())) {
+        reconnect_adv_stage = reconnect_stage_for_elapsed(
+            k_uptime_get_32() - (uint32_t)atomic_get(&disconnected_at_ms));
+        param = reconnect_adv_param(reconnect_adv_stage);
+    } else {
+        reconnect_adv_stage = 0;
+    }
 
     (void)ibeacon_stop();
     err = bt_le_adv_stop();
@@ -669,7 +762,7 @@ int ble_start_setup_advertising(bool is_new_connection)
         return err;
     }
 
-    err = bt_le_adv_start(&joya_adv_param,
+    err = bt_le_adv_start(&param,
                           ad, ARRAY_SIZE(ad),
                           NULL, 0);
 
@@ -684,11 +777,90 @@ int ble_start_setup_advertising(bool is_new_connection)
     if (ble_has_connection()) {
         atomic_clear(&connectable_adv_running);
     }
+    if (!is_new_connection) {
+        atomic_set(&reconnect_adv_enabled, 1);
+        schedule_reconnect_adv_stage();
+    }
+    return 0;
+}
+
+int ble_update_reconnect_advertising(void)
+{
+    if (!atomic_get(&disconnected_at_valid) ||
+        !atomic_get(&reconnect_adv_enabled) ||
+        ble_has_connection()) {
+        return 0;
+    }
+
+    uint8_t stage = emergency_phase_needs_notification(
+        storage_get_emergency_phase()) ? 0 : reconnect_stage_for_elapsed(
+            k_uptime_get_32() - (uint32_t)atomic_get(&disconnected_at_ms));
+    if (atomic_get(&reconnect_adv_recovering)) {
+        struct bt_le_adv_param param = reconnect_adv_param(stage);
+        int err = bt_le_adv_start(&param, ad, ARRAY_SIZE(ad), NULL, 0);
+        if (err < 0) {
+            diagnostics_report_error(DIAG_ERROR_BLE);
+            diag_record(DIAG_EV_ADV, 1, (uint32_t)err);
+            if (atomic_get(&reconnect_adv_enabled) && !ble_has_connection()) {
+                (void)k_work_reschedule(&reconnect_adv_work,
+                                        K_MSEC(reconnect_adv_retry_ms));
+                reconnect_adv_retry_ms = MIN(reconnect_adv_retry_ms * 2, 60000U);
+            }
+            return 0;
+        }
+        atomic_clear(&reconnect_adv_recovering);
+        reconnect_adv_retry_ms = 5000;
+        atomic_set(&connectable_adv_running, 1);
+        if (ble_has_connection()) {
+            atomic_clear(&connectable_adv_running);
+        }
+        reconnect_adv_stage = stage;
+        schedule_reconnect_adv_stage();
+        return 0;
+    }
+
+    if (!atomic_get(&connectable_adv_running)) {
+        return 0;
+    }
+    if (stage == reconnect_adv_stage) {
+        schedule_reconnect_adv_stage();
+        return 0;
+    }
+
+    struct bt_le_adv_param param = reconnect_adv_param(stage);
+    int err = bt_le_adv_stop();
+    if (err < 0) {
+        diagnostics_report_error(DIAG_ERROR_BLE);
+        diag_record(DIAG_EV_ADV, 2, (uint32_t)err);
+        (void)k_work_reschedule(&reconnect_adv_work, K_SECONDS(5));
+        return 0;
+    }
+    atomic_clear(&connectable_adv_running);
+    err = bt_le_adv_start(&param, ad, ARRAY_SIZE(ad), NULL, 0);
+    if (err < 0) {
+        diagnostics_report_error(DIAG_ERROR_BLE);
+        diag_record(DIAG_EV_ADV, 1, (uint32_t)err);
+        atomic_set(&reconnect_adv_recovering, 1);
+        if (atomic_get(&reconnect_adv_enabled) && !ble_has_connection()) {
+            (void)k_work_reschedule(&reconnect_adv_work,
+                                    K_MSEC(reconnect_adv_retry_ms));
+        }
+        return 0;
+    }
+    atomic_set(&connectable_adv_running, 1);
+    if (ble_has_connection()) {
+        atomic_clear(&connectable_adv_running);
+    }
+    reconnect_adv_stage = stage;
+    schedule_reconnect_adv_stage();
     return 0;
 }
 
 
 int ble_stop_advertising(void) {
+    (void)k_work_cancel_delayable(&reconnect_adv_work);
+    atomic_clear(&reconnect_adv_enabled);
+    atomic_clear(&reconnect_adv_recovering);
     (void)ibeacon_stop();
     int err = bt_le_adv_stop();
     if (err == 0 || err == -EALREADY) {

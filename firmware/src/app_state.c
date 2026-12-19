@@ -183,9 +183,10 @@ static void sync_ibeacon_mode(void)
     (void)ble_set_ibeacon_mode(mode);
 }
 
-static int start_advertising_with_ibeacon(bool is_new_connection)
+static int start_advertising_with_ibeacon(bool is_new_connection,
+                                         bool reset_progression)
 {
-    int err = ble_start_setup_advertising(is_new_connection);
+    int err = ble_start_setup_advertising(is_new_connection, reset_progression);
     if (err == 0) {
         sync_ibeacon_mode();
     }
@@ -194,7 +195,7 @@ static int start_advertising_with_ibeacon(bool is_new_connection)
 
 static void start_setup_from_idle(void)
 {
-    int ret = start_advertising_with_ibeacon(is_app_id_empty());
+    int ret = start_advertising_with_ibeacon(is_app_id_empty(), true);
     if (ret == 0) {
         suspended_idle = false;
         diag_record(DIAG_EV_SUSPEND, 2, 0);
@@ -205,12 +206,13 @@ static void start_setup_from_idle(void)
     }
 }
 
-static void start_critical_window(void)
+static void start_critical_window(bool reset_progression)
 {
     if (ble_has_connection()) {
         return;
     }
-    if (start_advertising_with_ibeacon(is_app_id_empty()) != 0) {
+    if (start_advertising_with_ibeacon(is_app_id_empty(),
+                                      reset_progression) != 0) {
         return;
     }
     (void)k_work_cancel_delayable(&connection_timeout_work);
@@ -492,7 +494,7 @@ void process_event(const app_event_t *entry) {
             bool recovering_emergency = is_in_emergency() &&
                                         !is_app_id_empty();
             test_setup_result = start_advertising_with_ibeacon(
-                !recovering_emergency);
+                !recovering_emergency, false);
             if (test_setup_result == 0) {
                 current_state = recovering_emergency ? STATE_BONDED_DISCONNECTED :
                                                        STATE_SETUP_MODE;
@@ -563,7 +565,7 @@ void process_event(const app_event_t *entry) {
             critical_idle = false;
             haptics_set_allowed(battery_level == 0);
             current_state = STATE_BONDED_DISCONNECTED;
-            ret = start_advertising_with_ibeacon(false);
+            ret = start_advertising_with_ibeacon(false, false);
             if (ret == 0) {
                 boot_reconnect_pending = false;
             } else {
@@ -646,7 +648,7 @@ void process_event(const app_event_t *entry) {
     if (event == EV_BTN_2_PULSE && !suspended_idle &&
         battery_level == 2 && !critical_window_open) {
         enter_critical_idle();
-        start_critical_window();
+        start_critical_window(true);
         return;
     }
 
@@ -658,7 +660,7 @@ void process_event(const app_event_t *entry) {
                 haptics_set_allowed(battery_level == 0);
             }
         } else {
-            start_critical_window();
+            start_critical_window(true);
         }
         return;
     }
@@ -678,7 +680,7 @@ void process_event(const app_event_t *entry) {
     }
 
     if (event == EV_BTN_2_PULSE && critical_window_open && !suspended_idle) {
-        if (start_advertising_with_ibeacon(is_app_id_empty()) == 0) {
+        if (start_advertising_with_ibeacon(is_app_id_empty(), true) == 0) {
             current_state = is_app_id_empty() ? STATE_SETUP_MODE :
                                                 STATE_BONDED_DISCONNECTED;
         }
@@ -710,7 +712,7 @@ void process_event(const app_event_t *entry) {
         }
 
         advertising_attempts++;
-        ret = start_advertising_with_ibeacon(is_app_id_empty());
+        ret = start_advertising_with_ibeacon(is_app_id_empty(), false);
         if (ret != 0) {
             if (advertising_attempts < 3 &&
                 (ret == -ENOMEM || ret == -EBUSY || ret == -EAGAIN)) {
@@ -720,6 +722,14 @@ void process_event(const app_event_t *entry) {
                     return;
                 }
             }
+        }
+        return;
+    }
+
+    if (event == EV_BLE_ADV_INTERVAL_UPDATE) {
+        if (!suspended_idle && current_state == STATE_BONDED_DISCONNECTED &&
+            !ble_has_connection()) {
+            (void)ble_update_reconnect_advertising();
         }
         return;
     }
@@ -945,24 +955,24 @@ void process_event(const app_event_t *entry) {
         reset_emergency_retry_index();
 
         if (suspended_idle && battery_level == 2) {
-            start_critical_window();
+            start_critical_window(false);
             return;
         }
 
         if (current_state == STATE_BONDED_DISCONNECTED) {
-            ret = start_advertising_with_ibeacon(false);
+            ret = start_advertising_with_ibeacon(false, false);
             if (ret != 0) {
                 schedule_advertising_restart();
             }
         } else if (current_state == STATE_UNPAIRED && !is_app_id_empty()) {
             current_state = STATE_BONDED_DISCONNECTED;
-            ret = start_advertising_with_ibeacon(false);
+            ret = start_advertising_with_ibeacon(false, false);
             if (ret != 0) {
                 schedule_advertising_restart();
             }
         } else if (current_state == STATE_UNPAIRED && is_app_id_empty()) {
             current_state = STATE_SETUP_MODE;
-            start_advertising_with_ibeacon(true);
+            start_advertising_with_ibeacon(true, false);
         }
 
         return;
@@ -1069,11 +1079,11 @@ void process_event(const app_event_t *entry) {
                 if (is_app_id_empty()) {
                     // LOG: No APP_ID stored - entering setup mode (starting ADV)
                     current_state = STATE_SETUP_MODE;
-                    start_advertising_with_ibeacon(true);
+                    start_advertising_with_ibeacon(true, false);
                 } else {
                     // LOG: APP_ID stored - entering bonded disconnected state (starting ADV)
                     current_state = STATE_BONDED_DISCONNECTED;
-                    start_advertising_with_ibeacon(false);
+                    start_advertising_with_ibeacon(false, false);
                 }
 
                 return;
@@ -1243,10 +1253,12 @@ void process_event(const app_event_t *entry) {
                 current_state = STATE_WAITING_NOTIFICATION_ENABLE;
             } else if (event == EV_BTN_2_PULSE) {
                 /* Let the user retry advertising if the restart after disconnect failed. */
-                ret = start_advertising_with_ibeacon(false);
+                ret = start_advertising_with_ibeacon(false, true);
                 if (ret == 0) {
                     (void)k_work_cancel_delayable(&advertising_restart_work);
                     haptics_play(HAPTICS_PATTERN_SETUP_MODE);
+                } else {
+                    schedule_advertising_restart();
                 }
             } 
             break;
