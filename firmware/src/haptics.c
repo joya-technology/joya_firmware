@@ -47,6 +47,9 @@ static K_WORK_DELAYABLE_DEFINE(haptics_effect_work, haptics_effect_work_handler)
 static struct k_work_sync pattern_work_sync;
 static struct k_work_sync effect_work_sync;
 static uint16_t effect_poll_count;
+static uint8_t history_haptic_tag;
+static uint32_t history_haptic_start_ms;
+static bool history_haptic_active;
 static void haptics_diagnostic_work_handler(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(haptics_diagnostic_work,
                                haptics_diagnostic_work_handler);
@@ -259,6 +262,30 @@ static int drv2605_idle(void)
 
 	result = haptics_i2c_suspend();
 	return err < 0 ? err : result;
+}
+
+static void history_haptic_start(uint8_t tag, uint32_t start_ms)
+{
+	history_haptic_tag = tag;
+	history_haptic_start_ms = start_ms;
+	history_haptic_active = true;
+	diag_record_at(DIAG_EV_HAPTIC_START, tag, 0,
+		       history_haptic_start_ms);
+}
+
+static void history_haptic_end(enum diag_haptic_result result, int idle_result)
+{
+	if (!history_haptic_active) {
+		return;
+	}
+	uint32_t end_ms = k_uptime_get_32();
+	if (idle_result < 0) {
+		result = DIAG_HAPTIC_STOP_ERROR;
+	}
+	diag_record_at(DIAG_EV_HAPTIC_END,
+		       history_haptic_tag | ((uint16_t)result << 8),
+		       end_ms - history_haptic_start_ms, end_ms);
+	history_haptic_active = false;
 }
 
 static int haptics_diagnostic_restore(void)
@@ -513,7 +540,8 @@ static void haptics_pattern_work_handler(struct k_work *work)
 	int err;
 
 	if (!get_next_step(&amplitude, &duration_ms)) {
-		drv2605_idle();
+		err = drv2605_idle();
+		history_haptic_end(DIAG_HAPTIC_OK, err);
 		void (*completion)(void) = pattern_completion;
 		pattern_completion = NULL;
 		if (completion) {
@@ -524,7 +552,8 @@ static void haptics_pattern_work_handler(struct k_work *work)
 
 	err = drv2605_set_rtp(amplitude);
 	if (err < 0) {
-		drv2605_idle();
+		(void)drv2605_idle();
+		history_haptic_end(DIAG_HAPTIC_I2C_ERROR, err);
 		void (*completion)(void) = pattern_completion;
 		pattern_completion = NULL;
 		if (completion) {
@@ -532,19 +561,26 @@ static void haptics_pattern_work_handler(struct k_work *work)
 		}
 		return;
 	}
-
+	uint32_t started_ms = k_uptime_get_32();
 	(void)k_work_reschedule(&haptics_pattern_work, K_MSEC(duration_ms));
+	if (!history_haptic_active && amplitude != HAPTIC_RTP_OFF) {
+		history_haptic_start((uint8_t)active_pattern, started_ms);
+	}
 }
 
 static void haptics_effect_work_handler(struct k_work *work)
 {
 	uint8_t go;
+	int err;
 
 	ARG_UNUSED(work);
 	/* Poll GO until the library effect finishes; bound the wait on faults. */
-	if (drv2605_read_reg(DRV2605_REG_GO, &go) < 0 ||
-	    (go & 0x01) == 0 || ++effect_poll_count >= 1000) {
-		drv2605_idle();
+	err = drv2605_read_reg(DRV2605_REG_GO, &go);
+	if (err < 0 || (go & 0x01) == 0 || ++effect_poll_count >= 1000) {
+		int idle_err = drv2605_idle();
+		history_haptic_end(err < 0 ? DIAG_HAPTIC_I2C_ERROR :
+			(go & 0x01) ? DIAG_HAPTIC_TIMEOUT : DIAG_HAPTIC_OK,
+			idle_err);
 		return;
 	}
 	(void)k_work_reschedule(&haptics_effect_work, K_MSEC(10));
@@ -688,6 +724,7 @@ void haptics_play_effect(enum haptics_effect effect)
 	pattern_completion = NULL;
 	(void)k_work_cancel_delayable_sync(&haptics_pattern_work, &pattern_work_sync);
 	(void)k_work_cancel_delayable_sync(&haptics_effect_work, &effect_work_sync);
+	history_haptic_end(DIAG_HAPTIC_INTERRUPTED, 0);
 	int err = drv2605_wake();
 	if (err < 0) {
 		return;
@@ -701,8 +738,10 @@ void haptics_play_effect(enum haptics_effect effect)
 		drv2605_idle();
 		return;
     }
+	uint32_t started_ms = k_uptime_get_32();
 	effect_poll_count = 0;
 	(void)k_work_schedule(&haptics_effect_work, K_MSEC(10));
+	history_haptic_start(0x80u | (uint8_t)effect, started_ms);
 }
 
 /**
@@ -735,6 +774,7 @@ int haptics_play_with_completion(enum haptics_pattern pattern,
 	pattern_completion = NULL;
 	(void)k_work_cancel_delayable_sync(&haptics_pattern_work, &pattern_work_sync);
 	(void)k_work_cancel_delayable_sync(&haptics_effect_work, &effect_work_sync);
+	history_haptic_end(DIAG_HAPTIC_INTERRUPTED, 0);
 	int err = drv2605_wake();
 	if (err < 0) {
 		drv2605_idle();
@@ -769,7 +809,8 @@ void haptics_stop(void)
 	(void)k_work_cancel_delayable_sync(&haptics_effect_work, &effect_work_sync);
 
 	if (haptics_ready) {
-		drv2605_idle();
+		int err = drv2605_idle();
+		history_haptic_end(DIAG_HAPTIC_INTERRUPTED, err);
 	} else if (haptic_enabled) {
 		/* Initialization may have failed after enabling the GPIO. */
 		(void)gpio_pin_set_dt(&haptic_en, 0);

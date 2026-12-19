@@ -5,6 +5,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/atomic.h>
+#include "diag_history.h"
 
 static const struct gpio_dt_spec button =
 	GPIO_DT_SPEC_GET(DT_ALIAS(boton_emergencia), gpios);
@@ -19,6 +20,9 @@ static void debounce_work_handler(struct k_work *work);
 static void click_window_work_handler(struct k_work *work);
 
 static uint32_t press_start_ms;
+static uint32_t diag_press_start_ms;
+static uint32_t last_edge_ms;
+static struct k_spinlock edge_lock;
 static atomic_t pulse_count;
 
 static bool last_stable_pressed = false;
@@ -59,6 +63,11 @@ void button_isr_handler(const struct device *dev,
 	ARG_UNUSED(cb);
 	ARG_UNUSED(pins);
 
+	/* Keep the ISR work to one clock read and one protected word store. */
+	uint32_t edge_ms = k_uptime_get_32();
+	k_spinlock_key_t key = k_spin_lock(&edge_lock);
+	last_edge_ms = edge_ms;
+	k_spin_unlock(&edge_lock, key);
 	(void)k_work_reschedule(&debounce_work, K_MSEC(DEBOUNTE_TIME_MS));
 }
 
@@ -68,7 +77,10 @@ static void debounce_work_handler(struct k_work *work)
 
 	uint32_t now_ms = k_uptime_get_32();
 
+	k_spinlock_key_t key = k_spin_lock(&edge_lock);
+	uint32_t edge_ms = last_edge_ms;
 	int pressed_raw = gpio_pin_get_dt(&button);
+	k_spin_unlock(&edge_lock, key);
 	if (pressed_raw < 0) {
 		return;
 	}
@@ -82,6 +94,7 @@ static void debounce_work_handler(struct k_work *work)
 	last_stable_pressed = pressed;
 
 	if (pressed) {
+		diag_press_start_ms = edge_ms;
 		press_start_ms = now_ms;
 		press_active = true;
 		factory_threshold_sent = false;
@@ -92,6 +105,7 @@ static void debounce_work_handler(struct k_work *work)
 			(void)k_work_cancel_delayable(&click_window_work);
 		}
 
+		diag_record_at(DIAG_EV_BUTTON_PRESS, 0, 0, edge_ms);
 		return;
 	}
 
@@ -110,12 +124,16 @@ static void debounce_work_handler(struct k_work *work)
 			send_button_event(EV_BTN_FACTORY_THRESHOLD);
 		}
 		send_button_event(EV_BTN_FACTORY_RESET);
+		diag_record_at(DIAG_EV_BUTTON_RELEASE, 0,
+			       edge_ms - diag_press_start_ms, edge_ms);
 		return;
 	}
 	if (press_time_ms >= BUTTON_SUSPEND_HOLD_MS) {
 		(void)k_work_cancel_delayable(&click_window_work);
 		atomic_set(&pulse_count, 0);
 		send_button_event(EV_BTN_SUSPEND_REQUEST);
+		diag_record_at(DIAG_EV_BUTTON_RELEASE, 0,
+			       edge_ms - diag_press_start_ms, edge_ms);
 		return;
 	}
 
@@ -123,6 +141,8 @@ static void debounce_work_handler(struct k_work *work)
 
 	(void)k_work_reschedule(&click_window_work,
 				 K_MSEC(CLICK_WINDOW_MS));
+	diag_record_at(DIAG_EV_BUTTON_RELEASE, 0,
+		       edge_ms - diag_press_start_ms, edge_ms);
 }
 
 static void click_window_work_handler(struct k_work *work)
@@ -163,6 +183,7 @@ int button_init(void)
 	}
 
 	last_stable_pressed = initial_pressed != 0;
+	last_edge_ms = k_uptime_get_32();
 	press_active = false;
 	factory_threshold_sent = false;
 	atomic_set(&pulse_count, 0);

@@ -144,6 +144,8 @@ sesión autenticada. Los comandos usan los bytes definidos en `app_comm.h`.
 | 23 | GATT_ERROR | 0 comando, 1 batería nivel, 2 batería medida, 3 diagnóstico GATT (`A0 MM`, `A2`, `A1` o error `Ex`) | Retorno | Error en notificación; `src/ble_driver.c:ble_send_event_for_conn,ble_send_battery_value,ble_diagnostics_notify_for_session`. Para `A2`, hasta tres reintentos transitorios en `src/diagnostics.c:send_timestamp` |
 | 32 | FSM_TRANSITION | Estado anterior en byte alto, nuevo en bajo | `event_type_t` disparador | Cambio de estado al procesar evento; `src/app_state.c:fsm_thread_loop` |
 | 33 | BUTTON | `event_type_t` interpretado | 0 | Pulsación interpretada por FSM; `src/app_state.c:process_event` |
+| 44 | BUTTON_PRESS | 0 | 0 | Flanco de pulsación validado por debounce; `uptime_ms` corresponde a la ISR del último flanco de esa transición. |
+| 45 | BUTTON_RELEASE | 0 | Duración en ms entre flancos validados | Flanco de liberación validado por debounce; se registra cada click individual. |
 | 34 | COMMAND_RX | Byte de comando; para rechazo en FSM, `event_type_t` | Resultado descrito arriba | Comando recibido, inválido o rechazado; `src/app_comm.c:on_rx_write_handler,on_rx_auth_write_handler`, `src/app_state.c:process_event` |
 | 35 | COMMAND_TX | Byte de comando | Retorno de notificación, 0 éxito | Comando enviado fuera de flujo agrupado; `src/ble_driver.c:ble_send_event_for_conn,ble_send_payload_authenticated`, `src/app_state.c:process_event` |
 | 36 | ROUTINE | 1 activación, 2 ACK/finalización | 0 | Rutina activada o confirmada; `src/app_state.c:handle_routine_button,process_event` |
@@ -155,6 +157,8 @@ sesión autenticada. Los comandos usan los bytes definidos en `app_comm.h`.
 | 42 | RETRY_END | Flujo/comando | 1 ACK, 2 cancelación, 3 desconexión, 4 cambio de estado/operación | ACK, cancelación, desconexión o cambio de operación; `src/diag_history.c:diag_retry_end` |
 | 43 | SUSPEND | 1 entrada, 2 salida | Para entrada: 0 gesto, 1 batería crítica, 2 reset fallido; para salida: 0 setup, 1 ventana crítica, 2 batería recuperada, 3 emergencia | Entrada/salida de suspensión; `src/app_state.c:enter_unpaired_idle,start_setup_from_idle,start_critical_window,process_event` |
 | 48 | HAPTIC | `haptics_diag_result_t` | Registro STATUS bruto, 0xff si no disponible | Autodiagnóstico háptico completado; `src/haptics.c:haptics_diagnostic_finish` |
+| 53 | HAPTIC_START | ID del patrón en byte bajo, o `0x80 \| effect` para efecto de biblioteca | 0 | Primer RTP no nulo aplicado o comando GO aceptado; `uptime_ms` es el inicio efectivo observado por firmware. |
+| 54 | HAPTIC_END | Mismo ID en byte bajo; resultado en byte alto | Duración en ms desde HAPTIC_START | Finalización tras idle, interrupción o fallo. Resultados: 0 completo, 1 interrumpido, 2 error I2C, 3 timeout, 4 error al detener. |
 | 49 | I2C | Reservado | 0 | Reservado; no se genera |
 | 50 | ADC | Reservado | 0 | Reservado; no se genera |
 | 51 | BATTERY_LEVEL | Nivel confirmado 0/1/2 | Nivel anterior (`0xffffffff` desconocido) | Nivel confirmado por votos; `src/battery.c:battery_finish_verification` |

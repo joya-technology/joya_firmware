@@ -177,6 +177,21 @@ Cada notificación contiene entre 1 y 4 registros consecutivos de 20 bytes, sin 
 
 El boot_id se obtiene de INFO para RAM o de CTRL para el informe persistente.
 
+Para correlacionar con PPK2, usar `uptime_ms` como instante del evento.
+`BUTTON_PRESS` (44) y `BUTTON_RELEASE` (45) conservan el instante del flanco
+capturado por la ISR y validado tras el debounce; `BUTTON_RELEASE.arg32` es la
+duración en ms. Cada click genera ambos registros, aunque la FSM interprete
+varios clicks como una sola acción `BUTTON` (33).
+
+`HAPTIC_START` (53) marca el primer RTP no nulo aplicado o el comando GO
+aceptado. `HAPTIC_END` (54) marca la finalización. En ambos, el byte bajo de
+`arg16` identifica el patrón (`haptics_pattern`) o un efecto de biblioteca
+(`0x80 | effect`). El byte alto de `HAPTIC_END.arg16` indica resultado:
+0 completo, 1 interrumpido, 2 error I2C, 3 timeout, 4 error al detener.
+`HAPTIC_END.arg32` contiene la duración en ms desde START. Si la ejecución
+falla antes de aplicar el primer RTP o aceptar GO, no hay START; los errores
+I2C se conservan en los eventos de reintento existentes.
+
 Se pueden almacenar los registros binarios originales y sus metadatos para decodificarlos posteriormente.
 
 ## 7. Comandos adicionales en CTRL

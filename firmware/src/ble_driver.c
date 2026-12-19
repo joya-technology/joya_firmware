@@ -45,7 +45,8 @@ static const struct bt_le_adv_param joya_adv_param = {
 /* Advertising intervals are in 0.625 ms units. */
 static const uint16_t reconnect_adv_intervals[] = {338, 510, 1216, 2056};
 static const uint32_t reconnect_adv_thresholds_ms[] = {
-    30 * 1000, 5 * 60 * 1000, 10 * 60 * 1000, 60 * 60 * 1000
+    //30 * 1000, 5 * 60 * 1000, 10 * 60 * 1000, 60 * 60 * 1000
+    15 * 1000, 30 * 1000, 45 * 1000, 60 * 1000
 };
 static atomic_t disconnected_at_ms;
 static atomic_t disconnected_at_valid;

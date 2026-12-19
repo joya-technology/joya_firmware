@@ -59,5 +59,12 @@ int main(void)
     diag_record_t batch[2];
     uint32_t next;
     assert(diag_read_many(1, batch, 2, &next) == 1 && next == 2);
+    diag_record_at(DIAG_EV_BUTTON_PRESS, 0, 0, 1000);
+    diag_record_at(DIAG_EV_BUTTON_RELEASE, 0, 275, 1275);
+    assert(diag_read(2, &record) == 0 &&
+           record.event_id == DIAG_EV_BUTTON_PRESS && record.uptime_ms == 1000);
+    assert(diag_read(3, &record) == 0 &&
+           record.event_id == DIAG_EV_BUTTON_RELEASE &&
+           record.uptime_ms == 1275 && record.arg32 == 275);
     return 0;
 }
