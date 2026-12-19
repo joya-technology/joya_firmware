@@ -1,2 +1,0 @@
--r requirements-energy.txt
-bleak==3.1.0
